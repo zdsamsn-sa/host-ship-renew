@@ -3,7 +3,8 @@
 """
 Host-Ship 自动登录 / 开机 / 续期
 面板: https://panel.host-ship.com
-续期流程: 右侧 Renew → 弹窗 → Add 2 days
+登录: 填表 → Turnstile → Complete the security check
+续期: 右侧 Renew → 弹窗 Add 2 days
 """
 
 from __future__ import annotations
@@ -35,14 +36,19 @@ _EXPAND_JS = """
 (function() {
     document.querySelectorAll('iframe').forEach(function(f){
         var s = (f.src || '');
-        if (s.indexOf('challenges.cloudflare.com') !== -1 || s.indexOf('turnstile') !== -1) {
-            f.style.cssText += ';width:300px!important;height:70px!important;visibility:visible!important;opacity:1!important;pointer-events:auto!important;z-index:2147483647!important;';
+        if (s.indexOf('challenges.cloudflare.com') !== -1 || s.indexOf('turnstile') !== -1 || !s) {
+            f.style.cssText += ';width:300px!important;height:70px!important;min-width:300px!important;min-height:65px!important;visibility:visible!important;opacity:1!important;pointer-events:auto!important;z-index:2147483647!important;';
             var p = f.parentElement;
             for (var i = 0; i < 12 && p; i++) {
-                try { p.style.overflow = 'visible'; } catch(e) {}
+                try { p.style.overflow = 'visible'; p.style.zIndex = '2147483646'; } catch(e) {}
                 p = p.parentElement;
             }
         }
+    });
+    document.querySelectorAll('.cf-turnstile, [data-sitekey]').forEach(function(el){
+        el.style.visibility = 'visible';
+        el.style.opacity = '1';
+        el.style.pointerEvents = 'auto';
     });
     return 'done';
 })()
@@ -54,10 +60,17 @@ _EXISTS_JS = """
     if (document.querySelector('.cf-turnstile, [data-sitekey]')) return true;
     var ifr = document.querySelectorAll('iframe');
     for (var i = 0; i < ifr.length; i++) {
-        if ((ifr[i].src || '').indexOf('challenges.cloudflare.com') !== -1) return true;
+        var s = ifr[i].src || '';
+        if (s.indexOf('challenges.cloudflare.com') !== -1 || s.indexOf('turnstile') !== -1) return true;
+        // 无 src 的 iframe 也可能是盾
+        var r = ifr[i].getBoundingClientRect();
+        if (r.width > 50 && r.height > 40 && r.width < 400) return true;
     }
     var body = (document.body && document.body.innerText) || '';
-    return body.indexOf('Verify you are human') !== -1 || body.indexOf('Success!') !== -1;
+    if (body.indexOf('Verify you are human') !== -1) return true;
+    if (body.indexOf('Success!') !== -1) return true;
+    if (body.indexOf('Complete the security check') !== -1) return true;
+    return false;
 })()
 """
 
@@ -69,10 +82,55 @@ _SOLVED_JS = """
     if (body.indexOf('Success!') !== -1) return true;
     var nodes = document.querySelectorAll('div, span, label, p');
     for (var n = 0; n < nodes.length; n++) {
-        var t = (nodes[n].innerText || '').trim();
+        var t = (nodes[n].innerText || nodes[n].textContent || '').trim();
         if (t === 'Success!' || t === 'Success') return true;
     }
+    if (document.querySelector('[data-state="success"]')) return true;
     return false;
+})()
+"""
+
+_REL_CLICK_JS = """
+(function(){
+    var points = [];
+    function add(x, y, tag){ points.push({x: Math.round(x), y: Math.round(y), tag: tag}); }
+    document.querySelectorAll('iframe').forEach(function(f){
+        var r = f.getBoundingClientRect();
+        if (r.width > 20 && r.height > 20) {
+            add(r.left + 22, r.top + r.height/2, 'iframe');
+            add(r.left + 30, r.top + r.height/2, 'iframe2');
+            add(r.left + 15, r.top + r.height/2, 'iframe3');
+        }
+    });
+    document.querySelectorAll('.cf-turnstile, [data-sitekey]').forEach(function(el){
+        var r = el.getBoundingClientRect();
+        if (r.width > 10) add(r.left + 22, r.top + r.height/2, 'widget');
+    });
+    var buttons = Array.from(document.querySelectorAll('button'));
+    var secBtn = buttons.find(function(b){
+        var t = (b.innerText || '').trim().toLowerCase();
+        return t.indexOf('security check') !== -1 || t.indexOf('complete the') !== -1;
+    });
+    var signBtn = buttons.find(function(b){
+        var t = (b.innerText || '').trim().toLowerCase();
+        return t === 'sign in' || t === 'login' || t === 'log in';
+    });
+    var ref = secBtn || signBtn;
+    var pwd = document.querySelector('input[type="password"]');
+    if (ref) {
+        var br = ref.getBoundingClientRect();
+        [40,55,70,85,100,120].forEach(function(dy){
+            add(br.left + 18, br.top - dy, 'above-btn-'+dy);
+            add(br.left + 28, br.top - dy, 'above-btn2-'+dy);
+        });
+    }
+    if (pwd) {
+        var pr = pwd.getBoundingClientRect();
+        [35,50,65,80,95].forEach(function(dy){
+            add(pr.left + 20, pr.top + pr.height + dy, 'below-pwd-'+dy);
+        });
+    }
+    return points;
 })()
 """
 
@@ -116,39 +174,6 @@ return (function(email, password) {
     setVal(pwdEl, password);
     return { ok: true, filledEmail: String(emailEl.value || ''), filledPwdLen: (password || '').length };
 })(arguments[0], arguments[1]);
-"""
-
-_REL_CLICK_JS = """
-(function(){
-    var points = [];
-    function add(x, y, tag){ points.push({x: Math.round(x), y: Math.round(y), tag: tag}); }
-    document.querySelectorAll('iframe').forEach(function(f){
-        var r = f.getBoundingClientRect();
-        if (r.width > 20 && r.height > 20) {
-            add(r.left + 22, r.top + r.height/2, 'iframe');
-            add(r.left + 30, r.top + r.height/2, 'iframe2');
-        }
-    });
-    var buttons = Array.from(document.querySelectorAll('button'));
-    var signBtn = buttons.find(function(b){
-        var t = (b.innerText || '').trim().toLowerCase();
-        return t === 'sign in' || t === 'login' || t === 'log in';
-    });
-    var pwd = document.querySelector('input[type="password"]');
-    if (signBtn) {
-        var br = signBtn.getBoundingClientRect();
-        [55,70,85,100,45,120].forEach(function(dy){
-            add(br.left + 18, br.top - dy, 'above-signin-'+dy);
-        });
-    }
-    if (pwd) {
-        var pr = pwd.getBoundingClientRect();
-        [40,55,70,85].forEach(function(dy){
-            add(pr.left + 20, pr.top + pr.height + dy, 'below-pwd-'+dy);
-        });
-    }
-    return points;
-})()
 """
 
 
@@ -239,6 +264,7 @@ def _cdp_click(sb, x: int, y: int) -> None:
 
 def fill_login_form(sb, email: str, password: str) -> bool:
     if not email or not password:
+        print(f"❌ EMAIL/PASSWORD 为空")
         return False
     try:
         result = sb.execute_script(_FILL_JS, email, password)
@@ -280,8 +306,8 @@ def fill_login_form(sb, email: str, password: str) -> bool:
                 pass
             sb.type("input[type='password']", password)
             return True
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"⚠️ 填密码: {e}")
     return False
 
 
@@ -292,87 +318,166 @@ def _is_solved(sb) -> bool:
         return False
 
 
+def _body_lower(sb) -> str:
+    try:
+        return (sb.get_page_source() or "").lower()
+    except Exception:
+        return ""
+
+
+def _has_security_ui(sb) -> bool:
+    """Host-Ship 登录页：盾或 Complete the security check 任一出现都算需要过盾"""
+    try:
+        if sb.execute_script(_EXISTS_JS):
+            return True
+    except Exception:
+        pass
+    src = _body_lower(sb)
+    keys = [
+        "verify you are human",
+        "complete the security check",
+        "cf-turnstile",
+        "challenges.cloudflare.com",
+        "success!",
+    ]
+    return any(k in src for k in keys)
+
+
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Turnstile...")
-    time.sleep(1.2)
-    try:
-        exists = sb.execute_script(_EXISTS_JS)
-    except Exception:
-        exists = False
-    src = (sb.get_page_source() or "").lower()
-    if not exists and "verify you are human" not in src and "success!" not in src:
-        print("ℹ️ 无 Turnstile")
-        return True
+    time.sleep(1.5)
+
+    if not _has_security_ui(sb) and not _is_solved(sb):
+        # 再等几秒，盾常延迟出现
+        for i in range(8):
+            time.sleep(1)
+            if _has_security_ui(sb) or _is_solved(sb):
+                print(f"  · 延迟出现安全验证（{i + 1}s）")
+                break
+        else:
+            print("ℹ️ 确认无 Turnstile / 安全检查 UI")
+            return True
+
     if _is_solved(sb):
-        print("✅ 已通过")
+        print("✅ 已通过（Success!/token）")
         return True
 
-    for _ in range(4):
+    for _ in range(5):
         try:
             sb.execute_script(_EXPAND_JS)
         except Exception:
             pass
         time.sleep(0.3)
 
-    for attempt in range(10):
+    for attempt in range(12):
         if _is_solved(sb):
-            print("✅ Turnstile 通过")
+            print(f"✅ Turnstile 通过（attempt {attempt}）")
             return True
+
         print(f"🖱️ 第 {attempt + 1} 次过盾...")
         try:
+            sb.execute_script(_EXPAND_JS)
+        except Exception:
+            pass
+
+        try:
             sb.uc_gui_click_captcha()
+            print("  · uc_gui_click_captcha")
         except Exception as e:
-            print(f"  uc: {e}")
-        time.sleep(1.2)
+            print(f"  · uc: {e}")
+
+        time.sleep(1.5)
         if _is_solved(sb):
+            print("✅ 通过（uc）")
             return True
 
         points = []
         try:
             points = sb.execute_script(_REL_CLICK_JS) or []
-        except Exception:
-            pass
-        for p in points[:12]:
+        except Exception as e:
+            print(f"  · 坐标: {e}")
+        print(f"  · 候选点: {len(points)}")
+        for p in points[:14]:
             if _is_solved(sb):
                 return True
             x, y = int(p["x"]), int(p["y"])
             if x < 5 or y < 5:
                 continue
-            print(f"  · ({x},{y}) {p.get('tag')}")
+            print(f"  · 点击 ({x},{y}) {p.get('tag')}")
             _cdp_click(sb, x, y)
             time.sleep(0.1)
             _xdotool_click(x, y)
-            time.sleep(0.8)
+            time.sleep(0.85)
             if _is_solved(sb):
+                print(f"✅ 通过 ({x},{y})")
                 return True
 
-        for _ in range(12):
+        for _ in range(14):
             time.sleep(0.5)
             if _is_solved(sb):
+                print("✅ 通过（等待）")
                 return True
 
-    return _is_solved(sb) or "Success!" in (sb.get_page_source() or "")
+        if attempt in (2, 5, 8):
+            shot(sb, f"ts_try_{attempt + 1}.png", f"Turnstile 第{attempt+1}次", push=False)
+
+    if _is_solved(sb) or "success!" in _body_lower(sb):
+        print("✅ 最终检测通过")
+        return True
+    print("❌ Turnstile 多次失败")
+    return False
 
 
-def _click_sign_in(sb) -> None:
-    for text in ["Sign in", "Login", "Log in", "登录"]:
+def _click_login_submit(sb) -> bool:
+    """Host-Ship 主按钮是 Complete the security check，其次 Sign in"""
+    texts = [
+        "Complete the security check",
+        "Complete security check",
+        "Sign in",
+        "Login",
+        "Log in",
+        "登录",
+    ]
+    for text in texts:
         try:
-            btn = f'button:contains("{text}")'
-            if sb.is_element_present(btn):
-                sb.click(btn)
-                print(f"✅ 点击: {text}")
-                return
-        except Exception:
-            continue
+            sel = f'button:contains("{text}")'
+            if sb.is_element_present(sel):
+                sb.click(sel)
+                print(f"✅ 点击提交: {text}")
+                return True
+        except Exception as e:
+            print(f"  点 {text}: {e}")
+    # JS 兜底
+    try:
+        t = sb.execute_script(
+            """
+            var btns = Array.from(document.querySelectorAll('button'));
+            for (var i = 0; i < btns.length; i++) {
+                var t = (btns[i].innerText || '').trim();
+                if (/security check/i.test(t) || /^sign in$/i.test(t) || /^log\\s*in$/i.test(t)) {
+                    btns[i].click();
+                    return t;
+                }
+            }
+            return null;
+            """
+        )
+        if t:
+            print(f"✅ JS 提交: {t}")
+            return True
+    except Exception as e:
+        print(f"  JS 提交: {e}")
     try:
         sb.press_keys("input[type='password']", "\n")
+        print("⌨️ 回车提交")
+        return True
     except Exception:
-        pass
+        return False
 
 
 def login(sb) -> bool:
     print(f"🌐 打开登录页: {LOGIN_URL}")
-    sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=6)
+    sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=8)
     time.sleep(3)
 
     for i in range(25):
@@ -384,53 +489,78 @@ def login(sb) -> bool:
         shot(sb, "login_wait.png", "⚠️ 等待表单超时")
 
     if not fill_login_form(sb, EMAIL, PASSWORD):
-        shot(sb, "login_no_form.png", "❌ 填表失败")
-        return False
-    print("✅ 已填账号密码")
-    time.sleep(1.5)
-
-    # 等盾
-    for i in range(10):
-        try:
-            if sb.execute_script(_EXISTS_JS):
-                break
-        except Exception:
-            pass
-        if "verify you are human" in (sb.get_page_source() or "").lower():
-            break
-        time.sleep(1)
-
-    if not handle_turnstile(sb):
-        if "Success!" not in (sb.get_page_source() or ""):
-            shot(sb, "login_turnstile_fail.png", "❌ Turnstile 失败")
+        time.sleep(3)
+        if not fill_login_form(sb, EMAIL, PASSWORD):
+            shot(sb, "login_no_form.png", "❌ 填表失败")
             return False
-
-    _click_sign_in(sb)
+    print("✅ 已填账号密码")
     time.sleep(2)
 
-    src = (sb.get_page_source() or "").lower()
-    if "verify you are human" in src and "success!" not in src:
-        handle_turnstile(sb)
-        _click_sign_in(sb)
+    # 主动等盾 / 安全检查 UI（Host-Ship 常延迟加载）
+    print("⏳ 等待安全验证 UI...")
+    for i in range(15):
+        if _has_security_ui(sb) or _is_solved(sb):
+            print(f"✅ 检测到安全验证相关 UI（{i + 1}s）")
+            break
+        time.sleep(1)
+    else:
+        print("ℹ️ 15s 内未明确检测到盾，仍尝试过盾+提交")
 
-    for _ in range(28):
+    if not handle_turnstile(sb):
+        if "success!" not in _body_lower(sb):
+            shot(sb, "login_turnstile_fail.png", "❌ Turnstile 失败")
+            return False
+        print("⚠️ 页面有 Success!，继续")
+
+    print("🖱️ 提交登录（Complete the security check）...")
+    _click_login_submit(sb)
+    time.sleep(2)
+
+    # 提交后若仍需过盾
+    if _has_security_ui(sb) and not _is_solved(sb):
+        print("🔐 提交后仍需过盾...")
+        if handle_turnstile(sb) or "success!" in _body_lower(sb):
+            _click_login_submit(sb)
+        else:
+            shot(sb, "login_turnstile_after_submit.png", "❌ 提交后盾失败")
+            return False
+
+    print("⏳ 等待登录成功...")
+    for tick in range(35):
         time.sleep(1)
         url = (sb.get_current_url() or "").lower()
-        src = (sb.get_page_source() or "").lower()
-        if "invalid credentials" in src or "incorrect password" in src:
-            shot(sb, "login_bad.png", "❌ 密码错误")
+        src = _body_lower(sb)
+
+        if (
+            "invalid credentials" in src
+            or "incorrect password" in src
+            or "invalid email or password" in src
+            or "these credentials do not match" in src
+        ):
+            print("❌ 账号或密码错误")
+            shot(sb, "login_bad.png", "❌ Invalid credentials")
             return False
+
         if "/auth/login" in url:
-            if "success!" in src:
-                _click_sign_in(sb)
+            # 仍在登录页：可能盾刚成功，再点一次提交
+            if "success!" in src or _is_solved(sb):
+                if tick % 4 == 0:
+                    print("⏳ 盾已通过，再次提交...")
+                    _click_login_submit(sb)
+            elif _has_security_ui(sb) and tick in (5, 12, 20):
+                print("⏳ 仍在登录页，再试过盾...")
+                handle_turnstile(sb)
+                _click_login_submit(sb)
             continue
+
         if any(k in url for k in ("/server", "/account", "/dashboard")):
             print(f"✅ 登录成功: {sb.get_current_url()}")
             return True
-        if any(k in src for k in ("sign out", "logout", "all servers")):
+        if any(k in src for k in ("sign out", "logout", "all servers", "console")):
             print(f"✅ 登录成功: {sb.get_current_url()}")
             return True
 
+    print(f"❌ 登录超时: {sb.get_current_url()}")
     shot(sb, "login_failed.png", "❌ 登录超时")
     return False
 
@@ -441,7 +571,7 @@ def check_and_power_on(sb) -> None:
     time.sleep(5)
     shot(sb, "server_page.png", "🖥️ 服务器页", push=False)
 
-    src = (sb.get_page_source() or "").lower()
+    src = _body_lower(sb)
     offline = any(k in src for k in ("offline", "stopped", "installing"))
     online = any(k in src for k in ("online", "running", "starting"))
     print(f"状态 online={online} offline={offline}")
@@ -462,103 +592,53 @@ def check_and_power_on(sb) -> None:
                 return
         except Exception:
             continue
-    # 左侧绿色播放按钮等
-    try:
-        items = sb.execute_script(
-            """
-            return Array.from(document.querySelectorAll('button, [role="button"]'))
-              .filter(el => el.getBoundingClientRect().width > 0)
-              .map(el => (el.innerText||el.getAttribute('aria-label')||'').trim())
-              .filter(Boolean).slice(0, 30);
-            """
-        )
-        print(f"🧭 按钮: {items}")
-    except Exception:
-        pass
     print("⚠️ 未找到 Start")
     shot(sb, "no_start.png", "⚠️ 未找到开机", push=True)
 
 
-def _page_text(sb) -> str:
-    try:
-        return sb.get_page_source() or ""
-    except Exception:
-        return ""
-
-
 def do_renew(sb) -> None:
-    """
-    Host-Ship 续期:
-      1) 右侧栏点击 Renew
-      2) 弹窗 "Renew server" 中点击 "Add 2 days"
-    """
+    """右侧 Renew → 弹窗 Add 2 days"""
     print("\n🔄 开始续期...")
-    # 确保在服务器页
     sb.open(SERVER_URL)
     time.sleep(4)
     shot(sb, "before_renew.png", "续期前", push=False)
 
-    src = _page_text(sb)
-    if "Maximum 14 days" in src or "maximum 14 days" in src.lower():
-        # 有的版本直接在侧栏显示已满
-        if "reached" in src.lower() and "Add 2 days" not in src:
-            print("ℹ️ 已达 14 天上限（侧栏提示）")
-            shot(sb, "renew_maxed.png", "ℹ️ 已达 14 天上限")
-            send_tg("ℹ️", "续期已满 14 天", "Maximum 14 days reached")
-            return
-
-    # ---- 1. 点击右侧 Renew ----
+    # 1) Renew
     clicked_renew = False
-    for sel in [
-        'button:contains("Renew")',
-        'a:contains("Renew")',
-        'div:contains("Renew")',
-    ]:
-        try:
-            # 优先可见的 Renew（侧栏）
-            if sb.is_element_present(sel):
-                # 可能有多个，尽量点带日历/侧栏的
-                els = sb.find_elements(sel)
-                for el in els or []:
-                    try:
-                        t = (el.text or "").strip()
-                        if t == "Renew" or t.startswith("Renew"):
-                            el.click()
-                            print(f"✅ 点击侧栏 Renew ({t!r})")
-                            clicked_renew = True
-                            break
-                    except Exception:
-                        continue
-            if clicked_renew:
-                break
-        except Exception as e:
-            print(f"  Renew 选择器 {sel}: {e}")
-
-    if not clicked_renew:
-        # JS 兜底：找文案精确为 Renew 的可点击节点
-        try:
-            ok = sb.execute_script(
-                """
-                var nodes = Array.from(document.querySelectorAll('button, a, [role="button"], div, span'));
-                for (var i = 0; i < nodes.length; i++) {
-                    var el = nodes[i];
-                    var t = (el.innerText || el.textContent || '').trim();
-                    if (t === 'Renew' || t === '续期') {
-                        var r = el.getBoundingClientRect();
-                        if (r.width > 0 && r.height > 0) { el.click(); return true; }
-                    }
+    try:
+        ok = sb.execute_script(
+            """
+            var nodes = Array.from(document.querySelectorAll('button, a, [role="button"], div, span'));
+            for (var i = 0; i < nodes.length; i++) {
+                var el = nodes[i];
+                var t = (el.innerText || el.textContent || '').trim();
+                if (t === 'Renew' || t === '续期') {
+                    var r = el.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) { el.click(); return true; }
                 }
-                return false;
-                """
-            )
-            if ok:
-                print("✅ JS 点击 Renew")
-                clicked_renew = True
-        except Exception as e:
-            print(f"  JS Renew: {e}")
+            }
+            return false;
+            """
+        )
+        if ok:
+            print("✅ 点击 Renew")
+            clicked_renew = True
+    except Exception as e:
+        print(f"  JS Renew: {e}")
 
     if not clicked_renew:
-        print("❌ 未找到 Renew 按钮")
+        for sel in ['button:contains("Renew")', 'a:contains("Renew")']:
+            try:
+                if sb.is_element_present(sel):
+                    sb.click(sel)
+                    print("✅ 选择器点击 Renew")
+                    clicked_renew = True
+                    break
+            except Exception:
+                continue
+
+    if not clicked_renew:
+        print("❌ 未找到 Renew")
         shot(sb, "no_renew_btn.png", "❌ 未找到 Renew")
         send_tg("❌", "未找到 Renew 按钮", "")
         return
@@ -566,67 +646,48 @@ def do_renew(sb) -> None:
     time.sleep(2)
     shot(sb, "renew_modal.png", "续期弹窗", push=False)
 
-    src = _page_text(sb)
-    # 冷却：once every 60 seconds
-    if "every 60 seconds" in src.lower() or "once every" in src.lower():
-        print("ℹ️ 续期冷却中（60 秒限制）— 仍尝试点 Add 2 days")
-
-    # 已满且弹窗可能不给加
-    if "maximum 14 days" in src.lower() and "after renewing: 14" in src.lower():
-        # 12→14 仍可续；若已是 14 天可能按钮禁用
-        pass
-
-    # ---- 2. 弹窗中点击 "Add 2 days" ----
+    # 2) Add 2 days
     confirmed = False
-    for text in ["Add 2 days", "Add 2 Days", "Add days", "Confirm", "续期", "确认"]:
+    for text in ["Add 2 days", "Add 2 Days", "Add days", "Confirm", "确认"]:
         try:
             sel = f'button:contains("{text}")'
             if sb.is_element_present(sel):
                 sb.click(sel)
-                print(f"✅ 点击确认: {text}")
+                print(f"✅ 点击: {text}")
                 confirmed = True
                 break
-        except Exception as e:
-            print(f"  点 {text}: {e}")
+        except Exception:
+            continue
 
     if not confirmed:
         try:
-            ok = sb.execute_script(
+            t = sb.execute_script(
                 """
                 var nodes = Array.from(document.querySelectorAll('button, a, [role="button"]'));
                 for (var i = 0; i < nodes.length; i++) {
-                    var t = (nodes[i].innerText || nodes[i].textContent || '').trim();
+                    var t = (nodes[i].innerText || '').trim();
                     if (/add\\s*2\\s*days/i.test(t) || t === 'Confirm' || t === '确认') {
-                        nodes[i].click();
-                        return t;
+                        nodes[i].click(); return t;
                     }
                 }
                 return null;
                 """
             )
-            if ok:
-                print(f"✅ JS 点击确认: {ok}")
+            if t:
+                print(f"✅ JS 点击: {t}")
                 confirmed = True
         except Exception as e:
-            print(f"  JS 确认: {e}")
+            print(f"  JS Add2: {e}")
 
     if not confirmed:
-        print("❌ 未找到 Add 2 days 按钮")
+        print("❌ 未找到 Add 2 days")
         shot(sb, "no_add2days.png", "❌ 未找到 Add 2 days")
-        send_tg("❌", "弹窗中未找到 Add 2 days", "请检查是否已满 14 天或冷却中")
+        send_tg("❌", "弹窗中未找到 Add 2 days", "")
         return
 
     time.sleep(3)
     shot(sb, "after_renew.png", "✅ 已点 Add 2 days")
-
-    src2 = _page_text(sb).lower()
-    if "maximum 14" in src2 and "reached" in src2:
-        send_tg("ℹ️", "续期结果：可能已满 14 天", "")
-    elif "60 seconds" in src2 or "too fast" in src2:
-        send_tg("ℹ️", "续期冷却中", "请 60 秒后再试")
-    else:
-        send_tg("✅", "已点击 Add 2 days 完成续期", "每次 +2 天，上限 14 天")
-
+    send_tg("✅", "已点击 Add 2 days 完成续期", "每次 +2 天，上限 14 天")
     print("✅ 续期流程完成")
 
 
