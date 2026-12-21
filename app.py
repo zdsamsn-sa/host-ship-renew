@@ -2,15 +2,15 @@
 # -*- coding: utf-8 -*-
 """
 Host-Ship 自动登录 / 开机 / 续期
-过盾逻辑对齐 eooce/katabump-renew：
-  填表后强制 uc_gui_click_captcha（不因 EXISTS 误判而跳过）
-登录提交: Complete the security check
-续期: 右侧 Renew → 弹窗 Add 2 days
+过盾: uc_gui_click_captcha（对齐 katabump-renew）
+登录提交: Complete the security check / Sign in
+续期: 右侧 Renew → 弹窗「Add N days」（天数不固定，可能是 2/3/...）
 """
 
 from __future__ import annotations
 
 import os
+import re
 import time
 import socket
 import subprocess
@@ -31,7 +31,7 @@ LOGIN_URL = f"{BASE_URL}/auth/login"
 IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
 PROXY_SERVER = os.environ.get("PROXY_SERVER", "http://127.0.0.1:1081").strip()
 
-# ---------- 与 katabump-renew 同结构的 JS ----------
+# ---------- JS ----------
 _EXPAND_JS = """
 (function() {
     var ts = document.querySelector('input[name="cf-turnstile-response"]');
@@ -120,6 +120,77 @@ return (function(email, password) {
 })(arguments[0], arguments[1]);
 """
 
+# 找弹窗里「Add N days」按钮并点击（天数不固定）
+_CLICK_ADD_DAYS_JS = """
+(function() {
+    var nodes = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+    for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        var t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        // Add 2 days / Add 3 days / Add 1 day ...
+        if (/^add\\s+\\d+\\s+days?$/i.test(t)) {
+            var r = el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) {
+                el.click();
+                return t;
+            }
+        }
+    }
+    // 次选：含 Add 与 day 的按钮，排除 Cancel / Upgrade
+    for (var j = 0; j < nodes.length; j++) {
+        var el2 = nodes[j];
+        var t2 = (el2.innerText || el2.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (/add/i.test(t2) && /day/i.test(t2) && !/cancel/i.test(t2) && !/upgrade/i.test(t2)) {
+            var r2 = el2.getBoundingClientRect();
+            if (r2.width > 0 && r2.height > 0) {
+                el2.click();
+                return t2;
+            }
+        }
+    }
+    return null;
+})()
+"""
+
+_CLICK_RENEW_JS = """
+(function() {
+    var nodes = Array.from(document.querySelectorAll('button, a, [role="button"], div, span'));
+    for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        var t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
+        if (t === 'Renew' || t === '续期') {
+            var r = el.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) {
+                el.click();
+                return true;
+            }
+        }
+    }
+    return false;
+})()
+"""
+
+_CLICK_START_JS = """
+(function() {
+    var nodes = Array.from(document.querySelectorAll('button, a, [role="button"]'));
+    var names = ['Start', 'Power On', '开机', 'start'];
+    for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        var t = (el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim();
+        for (var j = 0; j < names.length; j++) {
+            if (t === names[j] || t.toLowerCase() === names[j].toLowerCase()) {
+                var r = el.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) {
+                    el.click();
+                    return t || names[j];
+                }
+            }
+        }
+    }
+    return null;
+})()
+"""
+
 
 def send_tg(icon: str, title: str, detail: str = "") -> None:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
@@ -183,7 +254,6 @@ def fill_login_form(sb, email: str, password: str) -> bool:
         print(f"⚠️ JS 填表: {e}")
     try:
         if sb.is_element_present("input[type='password']"):
-            # 兜底 type
             for sel in [
                 'input[type="email"]',
                 'input[type="text"]',
@@ -218,13 +288,6 @@ def _is_solved(sb) -> bool:
 
 
 def handle_turnstile(sb, force: bool = False) -> bool:
-    """
-    对齐 katabump-renew：
-    - expand
-    - 最多 6 次 uc_gui_click_captcha
-    - 用 token / Success! 判定
-    force=True：即使 EXISTS 为 false 也点（Host-Ship 常见）
-    """
     print("🔍 处理 Cloudflare Turnstile...")
     time.sleep(2)
 
@@ -247,7 +310,7 @@ def handle_turnstile(sb, force: bool = False) -> bool:
     )
 
     if not has_ui and not force:
-        print("ℹ️ 页面上未发现 Turnstile 相关标记（将按 force 策略由调用方决定）")
+        print("ℹ️ 未发现 Turnstile 标记")
         return True
 
     for _ in range(3):
@@ -288,7 +351,6 @@ def handle_turnstile(sb, force: bool = False) -> bool:
 
 
 def _click_login_submit(sb) -> None:
-    """Host-Ship 主按钮是 Complete the security check"""
     for text in [
         "Complete the security check",
         "Complete security check",
@@ -307,14 +369,16 @@ def _click_login_submit(sb) -> None:
     try:
         t = sb.execute_script(
             """
-            var btns = Array.from(document.querySelectorAll('button'));
-            for (var i = 0; i < btns.length; i++) {
-                var t = (btns[i].innerText || '').trim();
-                if (/security check/i.test(t) || /^sign in$/i.test(t) || /^log\\s*in$/i.test(t)) {
-                    btns[i].click(); return t;
+            (function(){
+                var btns = Array.from(document.querySelectorAll('button'));
+                for (var i = 0; i < btns.length; i++) {
+                    var t = (btns[i].innerText || '').trim();
+                    if (/security check/i.test(t) || /^sign in$/i.test(t) || /^log\\s*in$/i.test(t)) {
+                        btns[i].click(); return t;
+                    }
                 }
-            }
-            return null;
+                return null;
+            })()
             """
         )
         if t:
@@ -349,41 +413,33 @@ def login(sb) -> bool:
     print("✅ 已填账号密码")
     time.sleep(3)
 
-    # 等 Turnstile 控件（input 可能晚于 UI 出现）
     print("⏳ 等待 Turnstile...")
-    ts_found = False
     for i in range(12):
         try:
             if sb.execute_script(_EXISTS_JS):
-                ts_found = True
                 print(f"✅ EXISTS 检测到 Turnstile（{i + 1}s）")
                 break
         except Exception:
             pass
         src = (sb.get_page_source() or "").lower()
         if "verify you are human" in src or "complete the security check" in src:
-            ts_found = True
             print(f"✅ 页面文案检测到安全验证（{i + 1}s）")
             break
         time.sleep(1)
 
-    # ★ 关键：即使 EXISTS 为 false，登录页也强制过盾（Host-Ship 截图已证明盾在）
-    print("🛡️ 强制执行 uc_gui_click_captcha 过盾（不因误判跳过）...")
+    print("🛡️ 强制执行 uc_gui_click_captcha 过盾...")
     ok = handle_turnstile(sb, force=True)
     if not ok:
-        # 再给一次机会：有些环境第一次点偏
-        print("⚠️ 首次过盾未确认 token，再试一轮...")
+        print("⚠️ 首次过盾未确认，再试一轮...")
         ok = handle_turnstile(sb, force=True)
     if not ok and "success!" not in (sb.get_page_source() or "").lower():
         shot(sb, "login_turnstile_fail.png", "❌ Turnstile 失败")
-        # 仍尝试提交一次（少数情况 token 读不到但已过）
         print("⚠️ 过盾未确认，仍尝试提交一次")
 
     print("🖱️ 提交登录...")
     _click_login_submit(sb)
     time.sleep(2)
 
-    # 若仍停在登录页且盾未过，再点一次
     for extra in range(3):
         url = (sb.get_current_url() or "").lower()
         if "/auth/login" not in url:
@@ -418,7 +474,7 @@ def login(sb) -> bool:
         if "/auth/login" in url:
             continue
 
-        if any(k in url for k in ("/server", "/account", "/dashboard")):
+        if any(k in url for k in ("/server", "/account", "/dashboard")) or url.rstrip("/") == BASE_URL.rstrip("/"):
             print(f"✅ 登录成功: {sb.get_current_url()}")
             return True
         if any(k in src for k in ("sign out", "logout", "all servers", "console")):
@@ -437,12 +493,29 @@ def check_and_power_on(sb) -> None:
     shot(sb, "server_page.png", "🖥️ 服务器页", push=False)
 
     src = (sb.get_page_source() or "").lower()
+    # 更稳妥：看控制台是否在跑 / 顶部按钮
     offline = any(k in src for k in ("offline", "stopped", "installing"))
-    online = any(k in src for k in ("online", "running", "starting"))
+    online = any(
+        k in src
+        for k in ("online", "running", "starting", "app is running", "uptime")
+    )
     print(f"状态 online={online} offline={offline}")
+
     if online and not offline:
         print("✅ 在线，跳过开机")
         return
+
+    # JS 找 Start
+    try:
+        name = sb.execute_script(_CLICK_START_JS)
+        if name:
+            print(f"✅ 开机: {name}")
+            time.sleep(6)
+            shot(sb, "after_start.png", f"⚡ {name}")
+            send_tg("⚡", "已尝试开机", str(name))
+            return
+    except Exception as e:
+        print(f"  Start JS: {e}")
 
     for name in ["Start", "Power On", "开机"]:
         try:
@@ -456,31 +529,25 @@ def check_and_power_on(sb) -> None:
                 return
         except Exception:
             continue
-    print("⚠️ 未找到 Start")
+
+    print("⚠️ 未找到 Start（可能已在运行）")
     shot(sb, "no_start.png", "⚠️ 未找到开机", push=True)
 
 
 def do_renew(sb) -> None:
-    print("\n🔄 续期: Renew → Add 2 days")
+    """
+    1) 点右侧 Renew
+    2) 弹窗里点「Add N days」（N 可能是 2、3 等，不要写死）
+    """
+    print("\n🔄 续期: Renew → Add N days")
     sb.open(SERVER_URL)
     time.sleep(4)
     shot(sb, "before_renew.png", "续期前", push=False)
 
+    # ---- 1. Renew ----
     clicked = False
     try:
-        ok = sb.execute_script(
-            """
-            var nodes = Array.from(document.querySelectorAll('button, a, [role="button"], div, span'));
-            for (var i = 0; i < nodes.length; i++) {
-                var t = (nodes[i].innerText || nodes[i].textContent || '').trim();
-                if (t === 'Renew' || t === '续期') {
-                    var r = nodes[i].getBoundingClientRect();
-                    if (r.width > 0 && r.height > 0) { nodes[i].click(); return true; }
-                }
-            }
-            return false;
-            """
-        )
+        ok = sb.execute_script(_CLICK_RENEW_JS)
         if ok:
             print("✅ 点击 Renew")
             clicked = True
@@ -501,47 +568,75 @@ def do_renew(sb) -> None:
         send_tg("❌", "未找到 Renew", "")
         return
 
-    time.sleep(2)
+    time.sleep(2.5)
     shot(sb, "renew_modal.png", "续期弹窗", push=False)
 
+    src = sb.get_page_source() or ""
+    m = re.search(r"Add\s+(\d+)\s+days?", src, re.I)
+    if m:
+        print(f"ℹ️ 弹窗文案显示可加 {m.group(1)} 天")
+
+    # ---- 2. Add N days（正则匹配，不写死 2）----
     confirmed = False
-    for text in ["Add 2 days", "Add 2 Days", "Confirm"]:
-        try:
-            if sb.is_element_present(f'button:contains("{text}")'):
-                sb.click(f'button:contains("{text}")')
-                print(f"✅ 点击: {text}")
-                confirmed = True
-                break
-        except Exception:
-            continue
+    clicked_label = None
+
+    try:
+        clicked_label = sb.execute_script(_CLICK_ADD_DAYS_JS)
+        if clicked_label:
+            print(f"✅ JS 点击确认: {clicked_label}")
+            confirmed = True
+    except Exception as e:
+        print(f"  Add days JS: {e}")
 
     if not confirmed:
+        # Selenium 选择器兜底：常见 1~7 天
+        for n in range(1, 8):
+            for text in [f"Add {n} days", f"Add {n} day", f"Add {n} Days"]:
+                try:
+                    sel = f'button:contains("{text}")'
+                    if sb.is_element_present(sel):
+                        sb.click(sel)
+                        print(f"✅ 选择器点击: {text}")
+                        clicked_label = text
+                        confirmed = True
+                        break
+                except Exception:
+                    continue
+            if confirmed:
+                break
+
+    if not confirmed:
+        # 再兜底：所有可见按钮打印，并点含 Add 且含 day 的
         try:
-            t = sb.execute_script(
+            labels = sb.execute_script(
                 """
-                var nodes = Array.from(document.querySelectorAll('button'));
-                for (var i = 0; i < nodes.length; i++) {
-                    var t = (nodes[i].innerText || '').trim();
-                    if (/add\\s*2\\s*days/i.test(t)) { nodes[i].click(); return t; }
-                }
-                return null;
+                (function(){
+                    return Array.from(document.querySelectorAll('button'))
+                        .filter(function(b){ var r=b.getBoundingClientRect(); return r.width>0 && r.height>0; })
+                        .map(function(b){ return (b.innerText||'').replace(/\\s+/g,' ').trim(); })
+                        .filter(Boolean);
+                })()
                 """
             )
-            if t:
-                print(f"✅ JS 点击: {t}")
-                confirmed = True
+            print(f"🧭 可见按钮: {labels}")
         except Exception:
             pass
-
-    if not confirmed:
-        shot(sb, "no_add2days.png", "❌ 未找到 Add 2 days")
-        send_tg("❌", "未找到 Add 2 days", "")
+        shot(sb, "no_add_days.png", "❌ 未找到 Add N days")
+        send_tg("❌", "未找到 Add N days 按钮", "弹窗可能已变或冷却中")
         return
 
     time.sleep(3)
-    shot(sb, "after_renew.png", "✅ 已点 Add 2 days")
-    send_tg("✅", "已点击 Add 2 days", "每次 +2 天，上限 14 天")
-    print("✅ 续期完成")
+    shot(sb, "after_renew.png", f"✅ 已点 {clicked_label or 'Add N days'}")
+
+    src2 = (sb.get_page_source() or "").lower()
+    if "maximum 14" in src2 and "reached" in src2:
+        send_tg("ℹ️", "可能已满 14 天", str(clicked_label or ""))
+    elif "60 seconds" in src2 or "once every" in src2:
+        # 冷却提示在点之前就有，点后仍可能成功
+        send_tg("✅", f"已点击 {clicked_label}", "若遇 60 秒冷却请稍后再跑")
+    else:
+        send_tg("✅", f"续期成功: {clicked_label}", "上限 14 天")
+    print("✅ 续期流程完成")
 
 
 def main() -> None:
