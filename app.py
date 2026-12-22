@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Host-Ship 自动登录 / 开机 / 续期
-过盾: uc_gui_click_captcha（对齐 katabump-renew）
-登录提交: Complete the security check / Sign in
-续期: 右侧 Renew → 弹窗「Add N days」（天数不固定，可能是 2/3/...）
+Host-Ship 自动登录 / 开机 / 续期 (CDP Mode 修复版)
+过盾: activate_cdp_mode + cdp.gui_click_element (绕过 PyAutoGUI 坐标问题)
+续期: 右侧 Renew → 弹窗「Add N days」（天数不固定）
 """
 
 from __future__ import annotations
@@ -51,7 +50,13 @@ _EXPAND_JS = """
             f.style.width = '300px'; f.style.height = '65px';
             f.style.minWidth = '300px';
             f.style.visibility = 'visible'; f.style.opacity = '1';
+            f.style.pointerEvents = 'auto';
         }
+    });
+    document.querySelectorAll('.cf-turnstile, [data-sitekey]').forEach(function(el){
+        el.style.visibility = 'visible';
+        el.style.opacity = '1';
+        el.style.pointerEvents = 'auto';
     });
     return 'done';
 })()
@@ -120,14 +125,12 @@ return (function(email, password) {
 })(arguments[0], arguments[1]);
 """
 
-# 找弹窗里「Add N days」按钮并点击（天数不固定）
 _CLICK_ADD_DAYS_JS = """
 (function() {
     var nodes = Array.from(document.querySelectorAll('button, a, [role="button"]'));
     for (var i = 0; i < nodes.length; i++) {
         var el = nodes[i];
         var t = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
-        // Add 2 days / Add 3 days / Add 1 day ...
         if (/^add\\s+\\d+\\s+days?$/i.test(t)) {
             var r = el.getBoundingClientRect();
             if (r.width > 0 && r.height > 0) {
@@ -136,7 +139,6 @@ _CLICK_ADD_DAYS_JS = """
             }
         }
     }
-    // 次选：含 Add 与 day 的按钮，排除 Cancel / Upgrade
     for (var j = 0; j < nodes.length; j++) {
         var el2 = nodes[j];
         var t2 = (el2.innerText || el2.textContent || '').replace(/\\s+/g, ' ').trim();
@@ -287,8 +289,12 @@ def _is_solved(sb) -> bool:
         return False
 
 
-def handle_turnstile(sb, force: bool = False) -> bool:
-    print("🔍 处理 Cloudflare Turnstile...")
+def handle_turnstile_cdp(sb, force: bool = False) -> bool:
+    """
+    CDP Mode 过盾：使用 sb.cdp.gui_click_element() 直接操作 Turnstile 元素，
+    避免 PyAutoGUI 在 Xvfb 下的坐标偏移问题。
+    """
+    print("🔍 处理 Cloudflare Turnstile (CDP Mode)...")
     time.sleep(2)
 
     if _is_solved(sb):
@@ -313,40 +319,74 @@ def handle_turnstile(sb, force: bool = False) -> bool:
         print("ℹ️ 未发现 Turnstile 标记")
         return True
 
+    # 展开 Turnstile 控件，确保可见
     for _ in range(3):
         try:
             sb.execute_script(_EXPAND_JS)
         except Exception:
             pass
-        time.sleep(0.5)
+        time.sleep(0.4)
 
-    for attempt in range(6):
+    # 尝试通过 CDP 最大化窗口（解决 Xvfb 窗口过小的问题）
+    try:
+        sb.cdp.maximize()
+        print("🖥️ 已通过 CDP 最大化窗口")
+    except Exception as e:
+        print(f"⚠️ CDP maximize 异常: {e}")
+
+    # 候选选择器：直接指向 Turnstile 的容器或 iframe
+    selectors = [
+        "#turnstile-widget div",
+        "#turnstile-captcha div",
+        ".cf-turnstile",
+        '[data-sitekey]',
+        'iframe[src*="challenges.cloudflare.com"]',
+    ]
+
+    for attempt in range(8):
         if _is_solved(sb):
             print(f"✅ Turnstile 通过（第 {attempt} 次前）")
             return True
 
-        print(f"🖱️ 第 {attempt + 1} 次调用 uc_gui_click_captcha...")
-        try:
-            sb.uc_gui_click_captcha()
-        except Exception as e:
-            print(f"⚠️ uc_gui_click_captcha 异常: {e}")
+        print(f"🖱️ CDP 点击尝试 {attempt + 1}/8...")
+        clicked = False
+        for sel in selectors:
+            try:
+                sb.cdp.gui_click_element(sel)
+                print(f"  · gui_click_element({sel}) 已调用")
+                clicked = True
+                break  # 成功调用一个即可
+            except Exception as e:
+                # 选择器未命中，静默尝试下一个
+                continue
 
+        if not clicked:
+            # 兜底：尝试通过 CDP 点击坐标（基于窗口中心附近）
+            try:
+                sb.cdp.gui_click_x_y(400, 400)
+                print("  · gui_click_x_y(400,400) 兜底")
+            except Exception as e:
+                print(f"  · gui_click_x_y 异常: {e}")
+
+        # 等待 token 生成或 Success 出现
         for _ in range(16):
             time.sleep(0.5)
             if _is_solved(sb):
-                print(f"✅ Turnstile 通过（第 {attempt + 1} 次）")
+                print(f"✅ Turnstile 通过（第 {attempt + 1} 次 CDP 点击）")
                 return True
 
-        print(f"⚠️ 第 {attempt + 1} 次未通过，重试...")
+        print(f"⚠️ 第 {attempt + 1} 次未通过，展开并重试...")
         try:
             sb.execute_script(_EXPAND_JS)
+            sb.cdp.maximize()
         except Exception:
             pass
+        time.sleep(1)
 
     if _is_solved(sb) or "success!" in (sb.get_page_source() or "").lower():
         print("✅ 最终检测通过")
         return True
-    print("❌ Turnstile 6 次均失败")
+    print("❌ Turnstile 8 轮 CDP 点击均未通过")
     return False
 
 
@@ -395,7 +435,13 @@ def _click_login_submit(sb) -> None:
 
 def login(sb) -> bool:
     print(f"🌐 打开登录页: {LOGIN_URL}")
-    sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=8)
+    # 使用 CDP Mode 打开，配合 reconnect
+    try:
+        sb.activate_cdp_mode(LOGIN_URL)
+        sb.cdp.maximize()
+    except Exception as e:
+        print(f"⚠️ activate_cdp_mode 异常: {e}")
+        sb.uc_open_with_reconnect(LOGIN_URL, reconnect_time=8)
     time.sleep(5)
 
     for i in range(25):
@@ -411,27 +457,15 @@ def login(sb) -> bool:
         shot(sb, "login_no_form.png", "❌ 填表失败")
         return False
     print("✅ 已填账号密码")
-    time.sleep(3)
+    time.sleep(2)
 
-    print("⏳ 等待 Turnstile...")
-    for i in range(12):
-        try:
-            if sb.execute_script(_EXISTS_JS):
-                print(f"✅ EXISTS 检测到 Turnstile（{i + 1}s）")
-                break
-        except Exception:
-            pass
-        src = (sb.get_page_source() or "").lower()
-        if "verify you are human" in src or "complete the security check" in src:
-            print(f"✅ 页面文案检测到安全验证（{i + 1}s）")
-            break
-        time.sleep(1)
-
-    print("🛡️ 强制执行 uc_gui_click_captcha 过盾...")
-    ok = handle_turnstile(sb, force=True)
+    print("⏳ 检查 Turnstile...")
+    # 强制过盾
+    ok = handle_turnstile_cdp(sb, force=True)
     if not ok:
         print("⚠️ 首次过盾未确认，再试一轮...")
-        ok = handle_turnstile(sb, force=True)
+        ok = handle_turnstile_cdp(sb, force=True)
+
     if not ok and "success!" not in (sb.get_page_source() or "").lower():
         shot(sb, "login_turnstile_fail.png", "❌ Turnstile 失败")
         print("⚠️ 过盾未确认，仍尝试提交一次")
@@ -452,7 +486,7 @@ def login(sb) -> bool:
             continue
         if "verify you are human" in src:
             print(f"⏳ 仍需过盾，追加第 {extra + 1} 轮...")
-            handle_turnstile(sb, force=True)
+            handle_turnstile_cdp(sb, force=True)
             _click_login_submit(sb)
             time.sleep(2)
 
@@ -493,7 +527,6 @@ def check_and_power_on(sb) -> None:
     shot(sb, "server_page.png", "🖥️ 服务器页", push=False)
 
     src = (sb.get_page_source() or "").lower()
-    # 更稳妥：看控制台是否在跑 / 顶部按钮
     offline = any(k in src for k in ("offline", "stopped", "installing"))
     online = any(
         k in src
@@ -505,7 +538,6 @@ def check_and_power_on(sb) -> None:
         print("✅ 在线，跳过开机")
         return
 
-    # JS 找 Start
     try:
         name = sb.execute_script(_CLICK_START_JS)
         if name:
@@ -535,16 +567,11 @@ def check_and_power_on(sb) -> None:
 
 
 def do_renew(sb) -> None:
-    """
-    1) 点右侧 Renew
-    2) 弹窗里点「Add N days」（N 可能是 2、3 等，不要写死）
-    """
     print("\n🔄 续期: Renew → Add N days")
     sb.open(SERVER_URL)
     time.sleep(4)
     shot(sb, "before_renew.png", "续期前", push=False)
 
-    # ---- 1. Renew ----
     clicked = False
     try:
         ok = sb.execute_script(_CLICK_RENEW_JS)
@@ -576,7 +603,6 @@ def do_renew(sb) -> None:
     if m:
         print(f"ℹ️ 弹窗文案显示可加 {m.group(1)} 天")
 
-    # ---- 2. Add N days（正则匹配，不写死 2）----
     confirmed = False
     clicked_label = None
 
@@ -589,7 +615,6 @@ def do_renew(sb) -> None:
         print(f"  Add days JS: {e}")
 
     if not confirmed:
-        # Selenium 选择器兜底：常见 1~7 天
         for n in range(1, 8):
             for text in [f"Add {n} days", f"Add {n} day", f"Add {n} Days"]:
                 try:
@@ -606,7 +631,6 @@ def do_renew(sb) -> None:
                 break
 
     if not confirmed:
-        # 再兜底：所有可见按钮打印，并点含 Add 且含 day 的
         try:
             labels = sb.execute_script(
                 """
@@ -632,7 +656,6 @@ def do_renew(sb) -> None:
     if "maximum 14" in src2 and "reached" in src2:
         send_tg("ℹ️", "可能已满 14 天", str(clicked_label or ""))
     elif "60 seconds" in src2 or "once every" in src2:
-        # 冷却提示在点之前就有，点后仍可能成功
         send_tg("✅", f"已点击 {clicked_label}", "若遇 60 秒冷却请稍后再跑")
     else:
         send_tg("✅", f"续期成功: {clicked_label}", "上限 14 天")
@@ -641,7 +664,7 @@ def do_renew(sb) -> None:
 
 def main() -> None:
     print("#" * 36)
-    print("  Host-Ship Auto Renew")
+    print("  Host-Ship Auto Renew (CDP Mode 修复版)")
     print("#" * 36)
 
     if not EMAIL or not PASSWORD:
@@ -665,7 +688,17 @@ def main() -> None:
     else:
         print("🌐 直连")
 
-    with SB(uc=True, test=True, headed=True, headless=False, proxy=proxy, locale_code="en") as sb:
+    # 关键：使用 CDP Mode + Xvfb，并显式设置 xvfb_metrics
+    with SB(
+        uc=True,
+        test=True,
+        headed=True,
+        headless=False,
+        xvfb=True,
+        xvfb_metrics="1920,1080",
+        proxy=proxy,
+        locale_code="en",
+    ) as sb:
         try:
             try:
                 sb.set_window_size(1920, 1080)
